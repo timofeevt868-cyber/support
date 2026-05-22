@@ -1,0 +1,308 @@
+import sqlite3
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
+
+# ========== КОНФИГУРАЦИЯ ==========
+BOT_TOKEN = "8997290694:AAHfMXaZi6WZydHp98RfXrctG6lpUimBC4U"  # Замените на реальный токен
+ADMIN_IDS = [8769232009]  # Замените на ваш Telegram ID (узнать через @userinfobot)
+
+# ========== БАЗА ДАННЫХ ==========
+def init_db():
+    conn = sqlite3.connect('support.db')
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS tickets
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  user_id INTEGER,
+                  username TEXT,
+                  status TEXT DEFAULT 'open',
+                  created_at TIMESTAMP,
+                  last_update TIMESTAMP)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS messages
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  ticket_id INTEGER,
+                  sender_id INTEGER,
+                  message TEXT,
+                  timestamp TIMESTAMP)''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# ========== КЛАВИАТУРЫ ==========
+def get_main_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("📝 Создать тикет", callback_data="create_ticket")],
+        [InlineKeyboardButton("❓ Частые вопросы", callback_data="faq")],
+        [InlineKeyboardButton("📞 Связаться с оператором", callback_data="contact_operator")]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def get_admin_keyboard(ticket_id):
+    keyboard = [
+        [InlineKeyboardButton("✅ Закрыть тикет", callback_data=f"close_{ticket_id}")],
+        [InlineKeyboardButton("📋 История тикета", callback_data=f"history_{ticket_id}")]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def get_back_keyboard():
+    keyboard = [[InlineKeyboardButton("◀️ Назад", callback_data="back")]]
+    return InlineKeyboardMarkup(keyboard)
+
+# ========== ОСНОВНЫЕ ФУНКЦИИ ==========
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Команда /start"""
+    welcome_text = """
+🤖 *Добро пожаловать в службу поддержки!*
+
+Я помогу вам решить любой вопрос быстро и качественно.
+
+*Что я умею:*
+• 📝 Создавать тикеты для обращения к оператору
+• 📚 Отвечать на частые вопросы
+• 💬 Связываться с живым оператором
+
+Выберите действие на кнопках ниже:
+"""
+    await update.message.reply_text(welcome_text, 
+                                   parse_mode='Markdown',
+                                   reply_markup=get_main_keyboard())
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка кнопок"""
+    query = update.callback_query
+    await query.answer()
+    
+    if query.data == "create_ticket":
+        context.user_data['creating_ticket'] = True
+        await query.edit_message_text(
+            "📝 *Создание нового тикета*\n\nОпишите вашу проблему одним сообщением. Оператор ответит вам в ближайшее время.\n\nДля отмены отправьте /cancel",
+            parse_mode='Markdown',
+            reply_markup=get_back_keyboard()
+        )
+    
+    elif query.data == "faq":
+        faq_text = """
+❓ *Часто задаваемые вопросы*
+
+*1. Как пользоваться ботом?*
+Просто создайте тикет и опишите проблему.
+
+*2. Как долго ждать ответа?*
+Операторы отвечают в течение 15 минут в рабочее время.
+
+*3. Моя проблема не решена*
+Вы всегда можете создать новый тикет или написать @support_username
+
+*4. Технические вопросы*
+Проверьте интернет-соединение и перезапустите бота командой /start
+"""
+        await query.edit_message_text(faq_text, 
+                                     parse_mode='Markdown',
+                                     reply_markup=get_back_keyboard())
+    
+    elif query.data == "contact_operator":
+        await query.edit_message_text(
+            "📞 *Связь с оператором*\n\nСрочный вопрос? Напишите нашему оператору напрямую:\n@support_operator\n\nИли создайте тикет, чтобы не ждать ответа.",
+            parse_mode='Markdown',
+            reply_markup=get_back_keyboard()
+        )
+    
+    elif query.data == "back":
+        await query.edit_message_text(
+            "Выберите действие:",
+            reply_markup=get_main_keyboard()
+        )
+    
+    elif query.data.startswith("close_"):
+        ticket_id = int(query.data.split("_")[1])
+        conn = sqlite3.connect('support.db')
+        c = conn.cursor()
+        c.execute("UPDATE tickets SET status='closed' WHERE id=?", (ticket_id,))
+        conn.commit()
+        conn.close()
+        
+        await query.edit_message_text(f"✅ Тикет #{ticket_id} закрыт")
+        
+        # Уведомляем пользователя
+        conn = sqlite3.connect('support.db')
+        c = conn.cursor()
+        c.execute("SELECT user_id FROM tickets WHERE id=?", (ticket_id,))
+        user_id = c.fetchone()[0]
+        conn.close()
+        
+        await context.bot.send_message(user_id, f"✅ Ваш тикет #{ticket_id} закрыт администратором. Спасибо за обращение!")
+    
+    elif query.data.startswith("history_"):
+        ticket_id = int(query.data.split("_")[1])
+        conn = sqlite3.connect('support.db')
+        c = conn.cursor()
+        c.execute("SELECT sender_id, message, timestamp FROM messages WHERE ticket_id=? ORDER BY timestamp", (ticket_id,))
+        messages = c.fetchall()
+        conn.close()
+        
+        if not messages:
+            await query.edit_message_text("История пуста")
+            return
+        
+        history = f"📋 *История тикета #{ticket_id}*\n\n"
+        for msg in messages:
+            sender = "Пользователь" if msg[0] != ADMIN_IDS[0] else "Админ"
+            history += f"*{sender}* ({msg[2][:16]}):\n{msg[1]}\n\n"
+        
+        await query.edit_message_text(history[:4000], parse_mode='Markdown')
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка сообщений пользователей"""
+    user_id = update.effective_user.id
+    message_text = update.message.text
+    username = update.effective_user.username or "NoUsername"
+    
+    # Создание нового тикета
+    if context.user_data.get('creating_ticket'):
+        # Создаем новый тикет в БД
+        conn = sqlite3.connect('support.db')
+        c = conn.cursor()
+        c.execute("""INSERT INTO tickets (user_id, username, status, created_at, last_update)
+                     VALUES (?, ?, 'open', ?, ?)""",
+                  (user_id, username, datetime.now(), datetime.now()))
+        ticket_id = c.lastrowid
+        
+        # Сохраняем сообщение
+        c.execute("""INSERT INTO messages (ticket_id, sender_id, message, timestamp)
+                     VALUES (?, ?, ?, ?)""",
+                  (ticket_id, user_id, message_text, datetime.now()))
+        conn.commit()
+        conn.close()
+        
+        # Отправляем подтверждение пользователю
+        await update.message.reply_text(
+            f"✅ *Тикет #{ticket_id} создан!*\n\nВаше сообщение отправлено операторам. Мы ответим вам в ближайшее время.\n\nID тикета: {ticket_id}",
+            parse_mode='Markdown',
+            reply_markup=get_main_keyboard()
+        )
+        
+        # Уведомляем администраторов
+        for admin_id in ADMIN_IDS:
+            await context.bot.send_message(
+                admin_id,
+                f"🆕 *Новый тикет #{ticket_id}*\n\nОт: @{username}\nСообщение: {message_text[:200]}\n\nОтветьте на это сообщение, и ответ уйдёт пользователю.",
+                parse_mode='Markdown',
+                reply_markup=get_admin_keyboard(ticket_id)
+            )
+        
+        context.user_data['creating_ticket'] = False
+        return
+    
+    # Ответ администратора
+    if user_id in ADMIN_IDS:
+        # Проверяем, есть ли у нас контекст с user_id
+        if context.user_data.get('reply_to_user'):
+            target_user = context.user_data['reply_to_user']
+            await context.bot.send_message(target_user, f"👨‍💼 *Ответ оператора:*\n\n{message_text}", parse_mode='Markdown')
+            await update.message.reply_text("✅ Ответ отправлен пользователю!")
+            
+            # Сохраняем в БД
+            conn = sqlite3.connect('support.db')
+            c = conn.cursor()
+            c.execute("SELECT id FROM tickets WHERE user_id=? AND status='open' ORDER BY id DESC LIMIT 1", (target_user,))
+            ticket = c.fetchone()
+            if ticket:
+                c.execute("""INSERT INTO messages (ticket_id, sender_id, message, timestamp)
+                             VALUES (?, ?, ?, ?)""",
+                          (ticket[0], user_id, message_text, datetime.now()))
+                conn.commit()
+            conn.close()
+            
+            context.user_data['reply_to_user'] = None
+        else:
+            await update.message.reply_text(
+                "Чтобы ответить пользователю:\n1. Найдите сообщение от пользователя в любом тикете\n2. Нажмите 'Ответить' на это сообщение\n3. Или используйте команду /reply [user_id] [текст]"
+            )
+    
+    # Обычное сообщение от пользователя в существующий тикет
+    else:
+        conn = sqlite3.connect('support.db')
+        c = conn.cursor()
+        c.execute("SELECT id FROM tickets WHERE user_id=? AND status='open' ORDER BY id DESC LIMIT 1", (user_id,))
+        ticket = c.fetchone()
+        
+        if ticket:
+            ticket_id = ticket[0]
+            # Сохраняем сообщение
+            c.execute("""INSERT INTO messages (ticket_id, sender_id, message, timestamp)
+                         VALUES (?, ?, ?, ?)""",
+                      (ticket_id, user_id, message_text, datetime.now()))
+            c.execute("UPDATE tickets SET last_update=? WHERE id=?", (datetime.now(), ticket_id))
+            conn.commit()
+            
+            # Уведомляем админов
+            for admin_id in ADMIN_IDS:
+                await context.bot.send_message(
+                    admin_id,
+                    f"💬 *Новое сообщение в тикете #{ticket_id}*\n\nОт: @{username}\nСообщение: {message_text[:200]}\n\nОтветьте на это сообщение, чтобы продолжить диалог.\n\n/reply {user_id}",
+                    parse_mode='Markdown'
+                )
+            
+            await update.message.reply_text("📨 Сообщение отправлено операторам. Ожидайте ответа.", reply_markup=get_main_keyboard())
+        else:
+            await update.message.reply_text("У вас нет активных тикетов. Создайте новый через кнопку '📝 Создать тикет'", 
+                                          reply_markup=get_main_keyboard())
+
+async def reply_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Команда для ответа пользователю"""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    
+    if len(context.args) < 2:
+        await update.message.reply_text("Использование: /reply [user_id] [текст]\nПример: /reply 123456789 Привет!")
+        return
+    
+    user_id = int(context.args[0])
+    reply_text = " ".join(context.args[1:])
+    
+    await context.bot.send_message(user_id, f"👨‍💼 *Ответ оператора:*\n\n{reply_text}", parse_mode='Markdown')
+    await update.message.reply_text("✅ Ответ отправлен!")
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Отмена создания тикета"""
+    context.user_data['creating_ticket'] = False
+    await update.message.reply_text("❌ Создание тикета отменено", reply_markup=get_main_keyboard())
+
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Статистика для админов"""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    
+    conn = sqlite3.connect('support.db')
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM tickets WHERE status='open'")
+    open_tickets = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM tickets")
+    total_tickets = c.fetchone()[0]
+    conn.close()
+    
+    await update.message.reply_text(
+        f"📊 *Статистика поддержки*\n\n"
+        f"🟢 Открытых тикетов: {open_tickets}\n"
+        f"📋 Всего тикетов: {total_tickets}",
+        parse_mode='Markdown'
+    )
+
+# ========== ЗАПУСК БОТА ==========
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+    
+    # Регистрируем обработчики
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("reply", reply_command))
+    app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CallbackQueryHandler(button_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    
+    print("Бот запущен!")
+    app.run_polling()
+
+if __name__ == '__main__':
+    main()
